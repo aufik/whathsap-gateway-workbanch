@@ -109,6 +109,10 @@ func main() {
 					return nil, err
 				}
 				st.SetExportConfig(workbench.ExportConfig{
+					Conclusion: func(ctx context.Context, summary model.OverallSummary) (string, string, error) {
+						settings := s.SettingsForUser(ctx, userID)
+						return aiEngine.GenerateOPDConclusion(ai.ContextWithAIEngine(ctx, settings.AIEngine), summary)
+					},
 					MediaRoots: []string{
 						filepath.Join("data", "users", fmt.Sprintf("%d", userID), "downloads"),
 						filepath.Join("data", "downloads"),

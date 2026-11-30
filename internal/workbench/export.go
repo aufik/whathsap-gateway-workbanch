@@ -26,6 +26,7 @@ import (
 
 // ExportConfig mengatur sumber template dan lokasi pencarian lampiran.
 type ExportConfig struct {
+	Conclusion func(context.Context, model.OverallSummary) (text, engine string, err error)
 	// TemplatePath adalah workbook dasar (styling + sheet Petunjuk/Ringkasan).
 	// Kosong → pakai TemplatePathDefault.
 	TemplatePath string
@@ -279,7 +280,7 @@ func (s *DBStore) exportWorkbook(flt ...ExportFilter) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	opdOrder, fileName := s.meta(ctx)
+	_, fileName := s.meta(ctx)
 
 	index := buildMediaIndex(roots)
 	var missing []string
@@ -335,7 +336,19 @@ func (s *DBStore) exportWorkbook(flt ...ExportFilter) ([]byte, string, error) {
 
 	// Dashboard Ringkasan OPD (Tabel + KPI Cards + Grafik Interaktif)
 	if filter.IncludesSheet("summary") {
-		_ = fillDashboardOPDSheet(f, bank, opdOrder, fileName)
+		if err := WriteCombinedOPDSummary(f, filterBankRows(bank, filter), filterOOBRows(oob, filter), filterStressRows(stress, filter), fileName); err != nil {
+			return nil, "", err
+		}
+		if cfg.Conclusion != nil {
+			sum := combinedOPDSummary(filterBankRows(bank, filter), filterOOBRows(oob, filter), filterStressRows(stress, filter), fileName)
+			text, engine, conclusionErr := cfg.Conclusion(ctx, sum)
+			if conclusionErr != nil || strings.TrimSpace(text) == "" {
+				text, engine = LocalOPDConclusion(sum), "Lokal (fallback: LLM tidak tersedia atau gagal)"
+			}
+			if err := writeOPDConclusion(f, sum, text, engine); err != nil {
+				return nil, "", err
+			}
+		}
 	} else if len(filter.Sheets) > 0 {
 		_ = f.DeleteSheet(SheetDashboardOPD)
 		_ = f.DeleteSheet(excel.SheetRingkasan)
@@ -962,21 +975,21 @@ func fillDashboardOPDSheet(f *excelize.File, rows []model.TestRow, opdOrder []st
 	})
 
 	// 1. Title Baris 1
-	_ = f.SetRowHeight(sheet, 1, 30)
+	_ = f.SetRowHeight(sheet, 1, 42)
 	_ = f.MergeCell(sheet, "A1", "G1")
 	_ = f.SetCellValue(sheet, "A1", "DASHBOARD PERFORMA BOT WHATSAPP PER OPD")
 	_ = f.SetCellStyle(sheet, "A1", "G1", stTitle)
 
 	// 2. Subtitle Baris 2
-	_ = f.SetRowHeight(sheet, 2, 20)
+	_ = f.SetRowHeight(sheet, 2, 42)
 	_ = f.MergeCell(sheet, "A2", "G2")
-	_ = f.SetCellValue(sheet, "A2", fmt.Sprintf("Pemerintah Kota Medan — Evaluasi Ketepatan Jawaban Bot (Total: %d Soal, Diuji: %d)", sum.Total, sum.Tested))
+	_ = f.SetCellValue(sheet, "A2", fmt.Sprintf("Seluruh pertanyaan sesuai filter; Live Chat terpisah (Total: %d Soal, Diuji: %d)", sum.Total, sum.Tested))
 	_ = f.SetCellStyle(sheet, "A2", "G2", stSub)
 
 	_ = f.SetRowHeight(sheet, 3, 10) // blank spacer
 
 	// 3. KPI Cards (Baris 4 & 5)
-	_ = f.SetRowHeight(sheet, 4, 38)
+	_ = f.SetRowHeight(sheet, 4, 64)
 	_ = f.MergeCell(sheet, "A4", "B4")
 	_ = f.SetCellValue(sheet, "A4", fmt.Sprintf("TOTAL SOAL\n%d", sum.Total))
 	_ = f.SetCellStyle(sheet, "A4", "B4", stKpiTotal)
@@ -994,14 +1007,14 @@ func fillDashboardOPDSheet(f *excelize.File, rows []model.TestRow, opdOrder []st
 	_ = f.SetCellStyle(sheet, "E4", "E4", stKpiTotal)
 
 	_ = f.MergeCell(sheet, "F4", "G4")
-	_ = f.SetCellValue(sheet, "F4", fmt.Sprintf("TINGKAT AKURASI\n%.1f%%", sum.AccuracyPct))
+	_ = f.SetCellValue(sheet, "F4", fmt.Sprintf("KELULUSAN EVALUASI\n%.1f%%", sum.AccuracyPct))
 	_ = f.SetCellStyle(sheet, "F4", "G4", stKpiAkurasi)
 
 	_ = f.SetRowHeight(sheet, 5, 12) // blank spacer
 
 	// 4. Table Headers (Baris 6)
 	_ = f.SetRowHeight(sheet, 6, 26)
-	thCols := []string{"No", "Nama OPD / Unit Layanan", "Total Soal", "Cocok (Lolos)", "Tidak (Gagal)", "Belum Diuji", "Akurasi (%)"}
+	thCols := []string{"No", "Nama OPD / Unit Layanan", "Total Soal", "Cocok (Lolos)", "Tidak (Gagal)", "Belum Diuji", "Kelulusan (%)"}
 	for i, h := range thCols {
 		colName, _ := excelize.ColumnNumberToName(i + 1)
 		cell := fmt.Sprintf("%s6", colName)
@@ -1084,40 +1097,69 @@ func fillDashboardOPDSheet(f *excelize.File, rows []model.TestRow, opdOrder []st
 	_ = f.SetColWidth(sheet, "G", "G", 15)
 
 	// 6. Grafik Performa OPD (Clustered Column Chart)
+	const chartSheet = "Grafik OPD"
+	if idx, _ := f.GetSheetIndex(chartSheet); idx >= 0 {
+		_ = f.DeleteSheet(chartSheet)
+	}
 	if len(sum.ByOPD) > 0 {
-		chartCell := "I6"
-		_ = f.AddChart(sheet, chartCell, &excelize.Chart{
-			Type: excelize.Col,
-			Series: []excelize.ChartSeries{
-				{
-					Name:       fmt.Sprintf("'%s'!$D$6", sheet),
-					Categories: fmt.Sprintf("'%s'!$B$7:$B$%d", sheet, lastDataRow),
-					Values:     fmt.Sprintf("'%s'!$D$7:$D$%d", sheet, lastDataRow),
+		if _, err := f.NewSheet(chartSheet); err != nil {
+			return err
+		}
+		_ = f.SetCellValue(chartSheet, "A1", "GRAFIK HASIL EVALUASI PER OPD")
+		_ = f.SetCellValue(chartSheet, "A2", "Nama lengkap OPD ditampilkan horizontal. Setiap grafik memuat maksimal 10 OPD; urutan mengikuti tabel ringkasan.")
+		_ = f.MergeCell(chartSheet, "A1", "P1")
+		_ = f.MergeCell(chartSheet, "A2", "P2")
+		_ = f.SetCellStyle(chartSheet, "A1", "P1", stTitle)
+		_ = f.SetCellStyle(chartSheet, "A2", "P2", stSub)
+		_ = f.SetRowHeight(chartSheet, 1, 36)
+		_ = f.SetRowHeight(chartSheet, 2, 36)
+		for start := 7; start <= lastDataRow; start += 10 {
+			end := start + 9
+			if end > lastDataRow {
+				end = lastDataRow
+			}
+			chartCell := fmt.Sprintf("A%d", 4+((start-7)/10)*36)
+			if err := f.AddChart(chartSheet, chartCell, &excelize.Chart{
+				Type:      excelize.Bar,
+				Dimension: excelize.ChartDimension{Width: 1400, Height: 660},
+				XAxis:     excelize.ChartAxis{Font: excelize.Font{Size: 11}},
+				YAxis:     excelize.ChartAxis{Font: excelize.Font{Size: 11}, ReverseOrder: true},
+				Series: []excelize.ChartSeries{
+					{
+						Name:       fmt.Sprintf("'%s'!$D$6", sheet),
+						Fill:       excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{"16A34A"}},
+						Categories: fmt.Sprintf("'%s'!$B$%d:$B$%d", sheet, start, end),
+						Values:     fmt.Sprintf("'%s'!$D$%d:$D$%d", sheet, start, end),
+					},
+					{
+						Name:       fmt.Sprintf("'%s'!$E$6", sheet),
+						Fill:       excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{"DC2626"}},
+						Categories: fmt.Sprintf("'%s'!$B$%d:$B$%d", sheet, start, end),
+						Values:     fmt.Sprintf("'%s'!$E$%d:$E$%d", sheet, start, end),
+					},
 				},
-				{
-					Name:       fmt.Sprintf("'%s'!$E$6", sheet),
-					Categories: fmt.Sprintf("'%s'!$B$7:$B$%d", sheet, lastDataRow),
-					Values:     fmt.Sprintf("'%s'!$E$7:$E$%d", sheet, lastDataRow),
+				Title: excelize.ChartTitle{
+					Paragraph: []excelize.RichTextRun{
+						{Text: "Perbandingan Hasil Uji Bot per OPD (Cocok vs Tidak)"},
+					},
 				},
-			},
-			Title: excelize.ChartTitle{
-				Paragraph: []excelize.RichTextRun{
-					{Text: "Perbandingan Hasil Uji Bot per OPD (Cocok vs Tidak)"},
+				Legend: excelize.ChartLegend{
+					Position: "top",
+					Font:     &excelize.Font{Size: 12},
 				},
-			},
-			Legend: excelize.ChartLegend{
-				Position: "top",
-			},
-			PlotArea: excelize.ChartPlotArea{
-				ShowVal: true,
-			},
-			Format: excelize.GraphicOptions{
-				ScaleX:  1.45,
-				ScaleY:  1.25,
-				OffsetX: 15,
-				OffsetY: 5,
-			},
-		})
+				PlotArea: excelize.ChartPlotArea{
+					ShowVal: true,
+				},
+				Format: excelize.GraphicOptions{
+					ScaleX:  1,
+					ScaleY:  1,
+					OffsetX: 15,
+					OffsetY: 5,
+				},
+			}); err != nil {
+				return err
+			}
+		}
 	}
 
 	return nil
