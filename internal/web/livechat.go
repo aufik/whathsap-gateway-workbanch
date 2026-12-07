@@ -229,15 +229,9 @@ func (h *livechatHandlers) handleStartSession(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	title := strings.TrimSpace(req.Title)
-	if title == "" {
-		title = "Live Chat " + time.Now().Format("02 Jan 15:04")
-	}
-
-	reportText := strings.TrimSpace(req.ReportText)
-	if reportText == "" {
-		reportText = preview.ReportText
-	}
+	complaint := livechat.ResolveCivicCase(req.Title, req.ReportText, livechat.CivicCase{
+		Title: preview.Title, ReportText: preview.ReportText,
+	})
 
 	mode := livechat.CategoryMode(strings.TrimSpace(req.CategoryMode))
 	if mode == "" {
@@ -263,8 +257,8 @@ func (h *livechatHandlers) handleStartSession(w http.ResponseWriter, r *http.Req
 		DeviceUUID:      req.DeviceUUID,
 		WAPhone:         devicePhone(r.Context(), h.server, userID, req.DeviceUUID),
 		BotPhone:        botPhone,
-		Title:           title,
-		ReportText:      reportText,
+		Title:           complaint.Title,
+		ReportText:      complaint.ReportText,
 		NamaPengadu:     nama,
 		TanggalKejadian: tgl,
 		AlamatKejadian:  alamat,

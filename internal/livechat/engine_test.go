@@ -128,9 +128,11 @@ func (f *fakeWA) setConnected(v bool) {
 	f.connected = v
 	f.mu.Unlock()
 }
-func (f *fakeWA) SetPresenceAvailable(_ context.Context, _ bool) {}
+func (f *fakeWA) SetPresenceAvailable(_ context.Context, _ bool)                {}
 func (f *fakeWA) MarkBubblesRead(_ context.Context, _ string, _ []string) error { return nil }
-func (f *fakeWA) SimulateTyping(_ context.Context, _ string, _ string, _ model.HumanSettings) error { return nil }
+func (f *fakeWA) SimulateTyping(_ context.Context, _ string, _ string, _ model.HumanSettings) error {
+	return nil
+}
 func (f *fakeWA) PauseTyping(_ context.Context, _ string) error { return nil }
 
 // --- fixtures ---
@@ -236,6 +238,27 @@ func TestEngineFinishesOnDoneSignal(t *testing.T) {
 	}
 	if detail.Session.LastChatExcerpt == "" {
 		t.Fatalf("last_chat_excerpt must be populated on close")
+	}
+}
+
+func TestEngineStopsOnSampleCompletionAcrossBubbles(t *testing.T) {
+	st, _, uid := engineTestDeps(t)
+	sess := newTestSession(t, st, uid, ModeTypo, 40)
+	fake := newFakeWA()
+	eng := newTestEngine(t, sess, fake, st)
+	done, err := eng.consumeTurn(context.Background(), []CollectedBubble{
+		{Text: "*Aduan* Anda kami terima. Nomor: *ADU-20261203-ACNI0*. ```#030617```"},
+		{Text: "Mohon simpan pesan ini. ```#713384```"},
+	}, newHumanizer(fastSettings()))
+	if err != nil || !done {
+		t.Fatalf("done=%v err=%v", done, err)
+	}
+	detail, err := st.GetSessionDetail(context.Background(), uid, sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.texts) != 0 || detail.Session.Status != StatusFinished || detail.Session.TicketNo != "ADU-20261203-ACNI0" {
+		t.Fatalf("completion was answered or ticket incorrect: sends=%v session=%+v", fake.texts, detail.Session)
 	}
 }
 
@@ -390,31 +413,20 @@ func TestEngineTriggersCooldown(t *testing.T) {
 	}
 }
 
-// TestEngineEscalatesWhenKindUnknown drives the loop with replies the detector
-// cannot classify and asserts the turns progress through the essential fields.
-func TestEngineEscalatesWhenKindUnknown(t *testing.T) {
+func TestEngineStopsWhenKindUnknown(t *testing.T) {
 	st, _, uid := engineTestDeps(t)
 	sess := newTestSession(t, st, uid, ModeBenar, 5)
 	fake := newFakeWA("Halo kak", "Terima kasih", "Lanjut pak", "Detail tiket belum ada")
 	eng := newTestEngine(t, sess, fake, st)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = eng.Run(ctx)
+	if err := eng.Run(ctx); err == nil {
+		t.Fatal("expected unresolved intent error")
+	}
 
 	detail, _ := st.GetSessionDetail(context.Background(), uid, sess.ID)
-	kinds := make([]string, 0, len(detail.Turns))
-	for _, tr := range detail.Turns {
-		kinds = append(kinds, tr.QuestionKind)
-	}
-	if len(kinds) < 3 {
-		t.Fatalf("expected >=3 audit turns, got %v", kinds)
-	}
-	// First three fallbacks in order (laporan, nama, tanggal).
-	want := []string{string(KindIsiLaporan), string(KindNama), string(KindTanggal)}
-	for i, w := range want {
-		if kinds[i] != w {
-			t.Fatalf("turn %d kind=%q, want %q (all=%v)", i, kinds[i], w, kinds)
-		}
+	if len(detail.Turns) != 0 || len(fake.texts) != 1 || detail.Session.Status != StatusFailed {
+		t.Fatalf("unresolved prompt must not be answered: turns=%d sends=%d status=%s", len(detail.Turns), len(fake.texts), detail.Session.Status)
 	}
 }
 

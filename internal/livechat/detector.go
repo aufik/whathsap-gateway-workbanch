@@ -68,6 +68,7 @@ var kindRules = []struct {
 		"tanggal kejadian", "format: yyyy-mm-dd", "format yyyy-mm-dd",
 		"kapan kejadian", "tanggal peristiwa", "kapan kejadiannya",
 		"kapan kejadiannya terjadi", "kapan terjadinya",
+		"format tanggalnya belum bisa kami baca",
 	}},
 	// 6. Nama Pelapor
 	{KindNama, []string{
@@ -78,6 +79,7 @@ var kindRules = []struct {
 	{KindAlamat, []string{
 		"alamat kejadian", "alamat lengkap", "isi alamat", "dimana alamat",
 		"di mana alamat", "alamatnya",
+		"di lokasi mana kejadian tersebut berlangsung", "alamat kejadiannya di mana",
 	}},
 	// 8. Berkas Lampiran
 	{KindBerkas, []string{
@@ -93,6 +95,7 @@ var kindRules = []struct {
 		"ingin anda adukan", "hal yang ingin diadukan", "hal yang ingin dilaporkan",
 		"tentang apa yang ingin diadukan", "aduan tentang apa", "ingin melaporkan apa",
 		"apa yang ingin diadukan", "apa yang ingin dilaporkan",
+		"apa topik laporan", "apa yang sedang anda laporkan hari ini",
 	}},
 	// 10. Isi Laporan / Kejadian (deskripsi kronologi kejadian detail)
 	{KindIsiLaporan, []string{
@@ -104,6 +107,7 @@ var kindRules = []struct {
 		"laporan pengaduan", "dijelaskan lebih dulu kejadian", "kejadian atau masalah",
 		"masalah yang ingin disampaikan", "kejadian yang ingin disampaikan",
 		"jelaskan kejadian", "jelaskan masalah",
+		"apa yang terjadi di lokasi tersebut", "urutan kejadian", "kondisi terkini",
 	}},
 }
 
@@ -113,16 +117,16 @@ var doneSignals = []string{
 	"berhasil dikirim",
 	"laporan anda telah kami terima",
 	"pengaduan anda telah kami terima",
+	"aduan anda kami terima",
+	"aduan telah kami catat",
 	"pengaduan berhasil",
 	"tiket anda",
 	"nomor tiket",
 	"terkirim ke",
-	"diterima",
-	"selesai",
-	"terkirim",
 }
 
-var ticketRe = regexp.MustCompile(`#\s?([0-9]{5,6})\b`)
+var ticketRe = regexp.MustCompile(`\badu-[0-9]{8}-[a-z0-9]+\b`)
+var legacyTicketRe = regexp.MustCompile(`\b(?:nomor\s+tiket|tiket(?:\s+anda)?)\s*(?:adalah\s*)?#\s?([0-9]{5,6})\b`)
 
 // answerFallbackEscalation is used when the bot took more turns than we could
 // classify (last line was "lainnya"). We progressively fill laporan -> nama ->
@@ -209,6 +213,10 @@ func IsDone(botText string) (bool, string) {
 			return false, ""
 		}
 	}
+	// Confirmation summaries may quote completion words from the complaint.
+	if kind := DetectQuestionKind(botText); kind == KindKonfirmasi || kind == KindBatalKonfirmasi || strings.Contains(norm, "ringkasan aduan") {
+		return false, ""
+	}
 	for _, sig := range doneSignals {
 		if strings.Contains(norm, sig) {
 			return true, sig
@@ -217,13 +225,17 @@ func IsDone(botText string) (bool, string) {
 	return false, ""
 }
 
-// ExtractTicket pulls a 5-6 digit ticket number written as `#385692` (with or
-// without a space after `#`). Returns "" when the bot did not include one.
+// ExtractTicket prefers ADU-YYYYMMDD-ALNUM tickets over labeled legacy numeric
+// tickets. Bare # markers identify bubbles, not tickets.
 func ExtractTicket(botText string) string {
 	if strings.TrimSpace(botText) == "" {
 		return ""
 	}
-	m := ticketRe.FindStringSubmatch(botText)
+	norm := NormalizeForDetect(botText)
+	if ticket := ticketRe.FindString(norm); ticket != "" {
+		return strings.ToUpper(ticket)
+	}
+	m := legacyTicketRe.FindStringSubmatch(norm)
 	if len(m) < 2 {
 		return ""
 	}

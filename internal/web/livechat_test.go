@@ -422,16 +422,24 @@ func TestLivechatStartNotBlockedWhenRunnerIdle(t *testing.T) {
 // mockWorkingWA satisfies livechat.WAClient for HTTP endpoint tests
 type mockWorkingWA struct{}
 
-func (mockWorkingWA) SendText(context.Context, string, string) error                                  { return nil }
-func (mockWorkingWA) SendImage(context.Context, string, []byte, string, string) error                  { return nil }
-func (mockWorkingWA) SendDocument(context.Context, string, []byte, string, string, string) error       { return nil }
-func (mockWorkingWA) SendLocation(context.Context, string, float64, float64, string, string) error     { return nil }
-func (mockWorkingWA) RegisterCollector(string) (livechat.ReplyCollector, error)                        { return mockCollector{}, nil }
-func (mockWorkingWA) Status() model.WAStatus                                                           { return model.WAStatus{Connected: true, LoggedIn: true} }
-func (mockWorkingWA) SetPresenceAvailable(context.Context, bool)                                       {}
-func (mockWorkingWA) MarkBubblesRead(context.Context, string, []string) error                           { return nil }
-func (mockWorkingWA) SimulateTyping(context.Context, string, string, model.HumanSettings) error        { return nil }
-func (mockWorkingWA) PauseTyping(context.Context, string) error                                        { return nil }
+func (mockWorkingWA) SendText(context.Context, string, string) error                  { return nil }
+func (mockWorkingWA) SendImage(context.Context, string, []byte, string, string) error { return nil }
+func (mockWorkingWA) SendDocument(context.Context, string, []byte, string, string, string) error {
+	return nil
+}
+func (mockWorkingWA) SendLocation(context.Context, string, float64, float64, string, string) error {
+	return nil
+}
+func (mockWorkingWA) RegisterCollector(string) (livechat.ReplyCollector, error) {
+	return mockCollector{}, nil
+}
+func (mockWorkingWA) Status() model.WAStatus                                  { return model.WAStatus{Connected: true, LoggedIn: true} }
+func (mockWorkingWA) SetPresenceAvailable(context.Context, bool)              {}
+func (mockWorkingWA) MarkBubblesRead(context.Context, string, []string) error { return nil }
+func (mockWorkingWA) SimulateTyping(context.Context, string, string, model.HumanSettings) error {
+	return nil
+}
+func (mockWorkingWA) PauseTyping(context.Context, string) error { return nil }
 
 type mockCollector struct{}
 
@@ -476,7 +484,9 @@ func TestLivechatStartOptionalFieldsAutoRandom(t *testing.T) {
 		Assets:    assets,
 		Responder: &livechat.Responder{},
 		WA:        mockWorkingResolver{},
-		Settings:  func(ctx context.Context, u int64) (model.HumanSettings, bool) { return model.HumanSettings{BotPhone: "6281234567"}, true },
+		Settings: func(ctx context.Context, u int64) (model.HumanSettings, bool) {
+			return model.HumanSettings{BotPhone: "6281234567"}, true
+		},
 		MediaRoot: func(int64) string { return filepath.Join(tmp, "media") },
 		AssetRoot: func(int64) string { return filepath.Join(tmp, "assets") },
 		Emitter:   livechat.NopEmitter{},
@@ -506,9 +516,14 @@ func TestLivechatStartOptionalFieldsAutoRandom(t *testing.T) {
 	if sessObj["botPhone"] != "6281234567" {
 		t.Fatalf("botPhone must come from user_settings (winner), got %v", sessObj["botPhone"])
 	}
-	// Check title auto-fill:
-	if !strings.HasPrefix(sessObj["title"].(string), "Live Chat ") {
-		t.Fatalf("title should be auto-filled with Live Chat timestamp, got %v", sessObj["title"])
+	// Check coherent title & report auto-fill:
+	title, _ := sessObj["title"].(string)
+	report, _ := sessObj["reportText"].(string)
+	if title == "" || strings.HasPrefix(title, "Live Chat ") || report == "" {
+		t.Fatalf("title/report should be coherent CivicCase, got title=%q report=%q", title, report)
+	}
+	if want := livechat.ResolveCivicCase(title, "", livechat.CivicCase{}); want.ReportText != report {
+		t.Fatalf("title and report mismatched: title=%q report=%q want=%q", title, report, want.ReportText)
 	}
 	// Check random nama, tanggal, alamat:
 	if sessObj["namaPengadu"] == "" || sessObj["tanggalKejadian"] == "" || sessObj["alamatKejadian"] == "" {

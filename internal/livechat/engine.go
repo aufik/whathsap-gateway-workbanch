@@ -60,10 +60,6 @@ type Engine struct {
 	excerpt  []string
 	outside  bool
 	autoStop bool
-	// fallbackCount counts consecutive turns where the detector could not
-	// classify the bot question. Each increment escalates the answer so the
-	// bot does not get stuck repeating the same question (manual test #1).
-	fallbackCount int
 	// pending holds recognised bot questions that arrived in the same window
 	// but have not been answered yet. The Pemko bot often asks 2-3 questions
 	// back-to-back ("kejadian?", then "apakah ingin membuat pengaduan?",
@@ -231,6 +227,7 @@ func (e *Engine) consumeTurn(ctx context.Context, bubbles []CollectedBubble, hum
 
 	// 1. Persist & excerpt every received bubble.
 	var lastText string
+	var received []string
 	for _, b := range bubbles {
 		msgType := MsgText
 		mediaJSON := ""
@@ -252,6 +249,7 @@ func (e *Engine) consumeTurn(ctx context.Context, bubbles []CollectedBubble, hum
 		}
 		e.excerpt = append(e.excerpt, b.Text)
 		lastText = b.Text
+		received = append(received, b.Text)
 		e.emit("livechat_message", map[string]any{
 			"sessionId": e.session.ID,
 			"direction": "received",
@@ -262,13 +260,14 @@ func (e *Engine) consumeTurn(ctx context.Context, bubbles []CollectedBubble, hum
 	}
 
 	// 2. Detect cancellation or done
-	if cancelled, reason := IsCancelled(lastText); cancelled {
+	turnText := strings.Join(received, "\n")
+	if cancelled, reason := IsCancelled(turnText); cancelled {
 		return true, e.closeWith(StatusFailed, "dibatalkan bot: "+reason, e.ticket)
 	}
-	if done, reason := IsDone(lastText); done {
+	if done, reason := IsDone(turnText); done {
 		// Ticket can be split across bubbles: try the last bubble first, then
 		// the full excerpt. The persisted header gets it via closeWith argument.
-		ticket := ExtractTicket(lastText)
+		ticket := ExtractTicket(turnText)
 		if ticket == "" {
 			ticket = ExtractTicket(e.combineExcerpt())
 		}
@@ -280,19 +279,6 @@ func (e *Engine) consumeTurn(ctx context.Context, bubbles []CollectedBubble, hum
 
 	// 3. Compose the answer for the latest bubble.
 	kind := DetectQuestionKind(lastText)
-	if kind == KindLainnya || kind == KindUnknown {
-		// Only escalate through fields if AI is not configured.
-		// When AI is present, AI comprehends the bot's question directly.
-		if e.cfg.Responder == nil || e.cfg.Responder.AI == nil {
-			escalated := NextFallback(e.fallbackCount)
-			if escalated != KindLainnya {
-				e.fallbackCount++
-				kind = escalated
-			}
-		}
-	} else {
-		e.fallbackCount = 0
-	}
 	assets, _ := e.cfg.Store.ListAssets(ctx, e.session.UserID)
 	assets = filterOwned(assets, e.session.AssetIDs)
 	if e.rng == nil {
@@ -300,14 +286,19 @@ func (e *Engine) consumeTurn(ctx context.Context, bubbles []CollectedBubble, hum
 	}
 	isRepeat := (kind == e.lastAnsweredKind && kind != KindLainnya && kind != KindUnknown)
 	answer := e.cfg.Responder.ComposeForKind(ctx, kind, AnswerInput{
+		AIEngine:    e.cfg.Settings.AIEngine,
 		Session:     e.session,
 		Assets:      assets,
 		Random:      e.rng,
 		OutsideUsed: e.outside,
-		BotContext:  lastText,
+		BotContext:  turnText,
+		History:     LastNExcerpt(e.excerpt, 8),
 		IsRepeat:    isRepeat,
 	})
-	e.lastAnsweredKind = kind
+	if answer.Err != nil {
+		return false, answer.Err
+	}
+	e.lastAnsweredKind = answer.Kind
 	if answer.DidUseOutsideLoc {
 		e.outside = true
 	}
@@ -317,6 +308,7 @@ func (e *Engine) consumeTurn(ctx context.Context, bubbles []CollectedBubble, hum
 	if err != nil {
 		return false, err
 	}
+	e.excerpt = append(e.excerpt, "Pelapor: "+renderTurnAnswer(answer))
 
 	// 4. Persist outgoing + turn log. A failed turn insert must not crash the
 	//    whole session; we surface it in the note.
@@ -324,7 +316,7 @@ func (e *Engine) consumeTurn(ctx context.Context, bubbles []CollectedBubble, hum
 	if _, err := e.cfg.Store.InsertTurn(ctx, e.session.UserID, Turn{
 		SessionID:     e.session.ID,
 		TurnNo:        e.turns,
-		BotQuestion:   lastText,
+		BotQuestion:   turnText,
 		QuestionKind:  string(answer.Kind),
 		OurAnswer:     renderTurnAnswer(answer),
 		SentMediaJSON: sentMediaJSON,
@@ -339,7 +331,7 @@ func (e *Engine) consumeTurn(ctx context.Context, bubbles []CollectedBubble, hum
 		"sessionId":   e.session.ID,
 		"turnNo":      e.turns,
 		"kind":        string(answer.Kind),
-		"botQuestion": lastText,
+		"botQuestion": turnText,
 		"ourAnswer":   renderTurnAnswer(answer),
 		"matchStatus": answer.MatchStatus,
 	})

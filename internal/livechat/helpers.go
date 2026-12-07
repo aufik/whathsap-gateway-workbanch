@@ -66,6 +66,29 @@ var randomCases = []CivicCase{
 	},
 }
 
+// ResolveCivicCase fills only missing facts, keeping the complaint on one topic.
+func ResolveCivicCase(title, reportText string, preview CivicCase) CivicCase {
+	if strings.TrimSpace(title) == "" {
+		if strings.TrimSpace(reportText) == "" {
+			return preview
+		}
+		short := []rune(strings.Join(strings.Fields(reportText), " "))
+		if len(short) > 80 {
+			title = strings.TrimSpace(string(short[:80])) + "..."
+		} else {
+			title = string(short)
+		}
+	} else if strings.TrimSpace(reportText) == "" {
+		for _, c := range randomCases {
+			if strings.EqualFold(strings.TrimSpace(title), c.Title) {
+				return CivicCase{Title: title, ReportText: c.ReportText}
+			}
+		}
+		reportText = "Saya ingin melaporkan permasalahan terkait " + strings.TrimSpace(title) + ". Mohon ditindaklanjuti."
+	}
+	return CivicCase{Title: title, ReportText: reportText}
+}
+
 // RandomSessionPreview holds every value shown in the form when it opens. The
 // caller lets the tester edit any field; the final map is persisted to the
 // session so the loop never re-rolls.

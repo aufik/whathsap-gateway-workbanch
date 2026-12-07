@@ -38,7 +38,7 @@ func seededRand(seed int64) *rand.Rand { return rand.New(rand.NewSource(seed)) }
 func TestAnswerMatrix(t *testing.T) {
 	kinds := []QuestionKind{
 		KindNama, KindJudulLaporan, KindIsiLaporan, KindTanggal, KindAlamat,
-		KindTitikLokasi, KindBerkas, KindKonfirmasi, KindMenuAwal, KindLainnya,
+		KindTitikLokasi, KindBerkas, KindKonfirmasi, KindMenuAwal,
 	}
 	modes := []CategoryMode{ModeBenar, ModeTypo, ModeNgasal, ModeCelah}
 
@@ -190,18 +190,64 @@ func TestCelahBerkasToDocument(t *testing.T) {
 // hookStub verifies the AI hook is invoked for all modes, and that its
 // output goes through sanitizeAIText.
 type hookStub struct {
-	called   bool
-	lastMode CategoryMode
-	lastKind QuestionKind
-	out      string
-	err      error
+	called    bool
+	lastMode  CategoryMode
+	lastKind  QuestionKind
+	lastInput AnswerInput
+	kind      QuestionKind
+	out       string
+	err       error
 }
 
-func (h *hookStub) ComposeAnswer(_ context.Context, mode CategoryMode, kind QuestionKind, _, _ string) (string, error) {
+func (h *hookStub) ComposeAnswer(_ context.Context, kind QuestionKind, in AnswerInput) (AIAnswer, error) {
 	h.called = true
-	h.lastMode = mode
+	h.lastMode = in.Session.CategoryMode
 	h.lastKind = kind
-	return h.out, h.err
+	h.lastInput = in
+	resolved := h.kind
+	if resolved == KindUnknown {
+		resolved = kind
+	}
+	return AIAnswer{Kind: resolved, Text: h.out}, h.err
+}
+
+func TestAIResolvesUnknownWithSessionFacts(t *testing.T) {
+	sess := baseSession(ModeTypo)
+	h := &hookStub{kind: KindIsiLaporan, out: "Ada lubang besar di depan pasar min"}
+	in := AnswerInput{Session: sess, BotContext: "Apa yg berlangsung di sana?", History: "Pelapor: Jalan rusak"}
+	res := (&Responder{AI: h}).ComposeForKind(context.Background(), KindLainnya, in)
+	if res.Err != nil || res.Kind != KindIsiLaporan || res.Text != h.out || !strings.Contains(res.Note, "ai:typo") {
+		t.Fatalf("unexpected resolution: %+v", res)
+	}
+	if h.lastInput.Session.ReportText != sess.ReportText || h.lastInput.Session.Title != sess.Title || h.lastInput.Session.NamaPengadu != sess.NamaPengadu || h.lastInput.History != in.History || h.lastInput.BotContext != in.BotContext {
+		t.Fatal("AI did not receive complete session context")
+	}
+}
+
+func TestUnknownIntentFailsWithoutGenericAnswer(t *testing.T) {
+	for _, hook := range []AIHook{nil, &hookStub{err: errors.New("provider secret must not leak")}, &hookStub{out: "lanjut aja"}} {
+		res := (&Responder{AI: hook}).ComposeForKind(context.Background(), KindLainnya, AnswerInput{Session: baseSession(ModeTypo)})
+		if res.Err == nil || res.Text != "" || strings.Contains(res.Note, "secret") {
+			t.Fatalf("unsafe fallback: %+v", res)
+		}
+	}
+}
+
+func TestRejectedDateUsesIndonesianFormat(t *testing.T) {
+	res := (&Responder{}).ComposeForKind(context.Background(), KindTanggal, AnswerInput{
+		Session: baseSession(ModeTypo), BotContext: "Format tanggalnya belum bisa kami baca. Mohon tulis tanggal yang jelas.",
+	})
+	if res.Text != "5 November 2026" {
+		t.Fatalf("date=%q", res.Text)
+	}
+}
+
+func TestAIResolvedLocationUsesNativePayload(t *testing.T) {
+	h := &hookStub{kind: KindTitikLokasi, out: "invented map link"}
+	res := (&Responder{AI: h}).ComposeForKind(context.Background(), KindLainnya, AnswerInput{Session: baseSession(ModeBenar)})
+	if res.SendLoc == nil || res.SendLoc.Lat != 3.5952 || res.Text != "" {
+		t.Fatalf("not native location: %+v", res)
+	}
 }
 
 func TestAIHookAllModes(t *testing.T) {

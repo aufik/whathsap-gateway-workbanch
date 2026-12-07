@@ -149,11 +149,11 @@ function renderShell() {
         </div>
         <div class="lc-span-2 field-group">
           <div class="lc-label-row"><label for="lcTitle">Judul Pengaduan <small class="muted">(opsional)</small></label></div>
-          <input id="lcTitle" type="text" maxlength="200" placeholder="Kosongkan untuk otomatis dari waktu sesi" />
+          <input id="lcTitle" type="text" maxlength="200" placeholder="Kosongkan untuk judul otomatis sesuai isi pengaduan" />
         </div>
         <div class="lc-span-2 field-group">
           <div class="lc-label-row"><label for="lcReport">Isi Laporan / Pengaduan <small class="muted">(opsional)</small></label></div>
-          <textarea id="lcReport" rows="3" placeholder="Opsional: kosongkan untuk respons otomatis sesuai alur bot"></textarea>
+          <textarea id="lcReport" rows="3" placeholder="Kosongkan untuk isi otomatis yang sesuai judul pengaduan"></textarea>
         </div>
         <div class="field-group">
           <div class="lc-label-row"><label for="lcNama">Nama Pengadu <small class="muted">(opsional)</small></label><span id="lcTagNama" class="lc-label-badge random">acak</span></div>
@@ -553,6 +553,7 @@ function renderDetailPanel(detail) {
       <td>${escapeText(t.botQuestion || "")}</td>
       <td><strong>${escapeText(t.ourAnswer || "")}</strong></td>
       <td><span class="lc-chat-badge ${escapeText(t.matchStatus || "")}">${escapeText(t.matchStatus || "")}</span></td>
+      <td>${escapeText(t.note || "Tidak tersedia (data lama)")}</td>
     </tr>
   `).join("");
 
@@ -612,7 +613,7 @@ function renderDetailPanel(detail) {
     ` : `
       <div class="table-wrapper">
         <table class="lc-history-table">
-          <thead><tr><th>#</th><th>Jenis Pertanyaan</th><th>Pertanyaan Bot</th><th>Jawaban Kita</th><th>Status</th></tr></thead>
+          <thead><tr><th>#</th><th>Jenis Pertanyaan</th><th>Pertanyaan Bot</th><th>Jawaban Kita</th><th>Mode Uji</th><th>Sumber / Catatan</th></tr></thead>
           <tbody>${rowsHtml || '<tr><td colspan="5" class="muted" style="text-align:center;padding:16px;">Belum ada log per giliran.</td></tr>'}</tbody>
         </table>
       </div>

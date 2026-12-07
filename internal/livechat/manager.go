@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
-	"strings"
 	"sync"
 	"time"
 
@@ -112,8 +111,8 @@ func (m *Manager) StartSession(ctx context.Context, userID int64, in SessionInpu
 
 // StartBatch launches a sequential queue of N sessions (repeatCount >= 1).
 // Session 1 starts immediately and is returned to caller. Subsequent sessions
-// run after an inter-session human cooldown (15-30s) with freshly randomized
-// Medan data matching the form template. Canceling via Stop halts the batch immediately.
+// run after an inter-session human cooldown (15-30s), preserving supplied facts
+// and filling only empty fields. Canceling via Stop halts the batch immediately.
 func (m *Manager) StartBatch(ctx context.Context, userID int64, in SessionInput, repeatCount int) (Session, error) {
 	if repeatCount <= 0 {
 		repeatCount = 1
@@ -183,7 +182,9 @@ func (m *Manager) StartBatch(ctx context.Context, userID int64, in SessionInput,
 		}()
 
 		// Run session 1
-		_ = eng1.Run(runCtx)
+		if err := eng1.Run(runCtx); err != nil {
+			return
+		}
 
 		// Sequential loop for remaining sessions in the batch
 		for iter := 2; iter <= repeatCount; iter++ {
@@ -252,24 +253,22 @@ func (m *Manager) StartBatch(ctx context.Context, userID int64, in SessionInput,
 
 			nextIn := in
 			nextIn.RNGSeed = nextSeed
-			nextIn.Title = fmt.Sprintf("%s (%d/%d)", baseTitle, iter, repeatCount)
-			if in.Title == "" || in.Title == sess.Title || strings.HasPrefix(in.Title, "Live Chat ") {
-				nextIn.Title = fmt.Sprintf("%s (%d/%d)", preview.Title, iter, repeatCount)
-			}
-			if in.ReportText == "" || in.ReportText == sess.ReportText {
-				nextIn.ReportText = preview.ReportText
-			}
+			complaint := ResolveCivicCase(baseTitle, in.ReportText, CivicCase{
+				Title: preview.Title, ReportText: preview.ReportText,
+			})
+			nextIn.Title = fmt.Sprintf("%s (%d/%d)", complaint.Title, iter, repeatCount)
+			nextIn.ReportText = complaint.ReportText
 			// Only randomize fields that were empty in original input template
-			if in.NamaPengadu == "" || in.NamaPengadu == sess.NamaPengadu {
+			if in.NamaPengadu == "" {
 				nextIn.NamaPengadu = preview.NamaPengadu
 			}
-			if in.TanggalKejadian == "" || in.TanggalKejadian == sess.TanggalKejadian {
+			if in.TanggalKejadian == "" {
 				nextIn.TanggalKejadian = preview.TanggalKejadian
 			}
-			if in.AlamatKejadian == "" || in.AlamatKejadian == sess.AlamatKejadian {
+			if in.AlamatKejadian == "" {
 				nextIn.AlamatKejadian = preview.AlamatKejadian
 			}
-			if in.TitikLokasi == "" || in.TitikLokasi == sess.TitikLokasi {
+			if in.TitikLokasi == "" && in.TitikLokasiSrc != SourceEmpty {
 				nextIn.TitikLokasi = preview.TitikLokasi
 				nextIn.TitikLokasiSrc = SourceRandom
 			}
@@ -302,7 +301,9 @@ func (m *Manager) StartBatch(ctx context.Context, userID int64, in SessionInput,
 					"total":   repeatCount,
 				})
 			}
-			_ = nextEng.Run(runCtx)
+			if err := nextEng.Run(runCtx); err != nil {
+				return
+			}
 		}
 
 		if repeatCount > 1 && m.emitter != nil {

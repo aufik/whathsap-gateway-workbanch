@@ -83,16 +83,100 @@ func TestIsDoneSignals(t *testing.T) {
 
 func TestExtractTicket(t *testing.T) {
 	cases := map[string]string{
-		"Nomor tiket #385692":            "385692",
-		"tiket anda # 12345 sudah masuk": "12345",
-		"#1234":                          "", // 4 digits under minimum
-		"#9999999":                       "", // 7 digits over maximum
-		"tidak ada tiket":                "",
+		"Nomor tiket #385692":                "385692",
+		"tiket anda # 12345 sudah masuk":     "12345",
+		"#1234":                              "", // 4 digits under minimum
+		"#9999999":                           "", // 7 digits over maximum
+		"tidak ada tiket":                    "",
+		"#123456":                            "",
+		"Ringkasan aduan\n# 171158":          "",
+		"Nomor aduan: ADU-20261125-A1B2":     "ADU-20261125-A1B2",
+		"*Tiket*: \u200b`adu-20261125-a1b2`": "ADU-20261125-A1B2",
+		"Nomor tiket #385692\n# 171158\nAduan Anda kami terima. ADU-20261125-Z9X8\n# 171159": "ADU-20261125-Z9X8",
+		"ADU-2026112-A1B2":  "",
+		"ADU-20261125-":     "",
+		"XADU-20261125-ABC": "",
 	}
 	for in, want := range cases {
 		if got := ExtractTicket(in); got != want {
 			t.Fatalf("ExtractTicket(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestDetectSamplePromptsWithoutPrematureDone(t *testing.T) {
+	cases := []struct {
+		text string
+		want QuestionKind
+	}{
+		{"Apa topik laporan yang ingin Anda sampaikan?", KindJudulLaporan},
+		{"*Apa* topik laporan Anda hari ini?\u200b", KindJudulLaporan},
+		{"Apa yang sedang Anda laporkan hari ini?", KindJudulLaporan},
+		{"Apa yang terjadi di lokasi tersebut dan sejak kapan kondisi ini berlangsung?", KindIsiLaporan},
+		{"Mohon jelaskan urutan kejadian dan kondisi terkini.", KindIsiLaporan},
+		{"Mohon jelaskan *urutan kejadian*\u200b dan _kondisi terkini_.", KindIsiLaporan},
+		{"Format tanggalnya belum bisa kami baca. Mohon tulis ulang tanggalnya.", KindTanggal},
+		{"*Format tanggalnya*\u200b belum bisa kami baca. Gunakan YYYY-MM-DD.", KindTanggal},
+		{"Di lokasi mana kejadian tersebut berlangsung?", KindAlamat},
+		{"Alamat kejadiannya di mana?", KindAlamat},
+		{"*Alamat kejadiannya*\u200b di mana?", KindAlamat},
+		{"Baik, detail kejadian dan alamat sudah kami catat. Boleh diinfokan nama Anda?", KindNama},
+		{"Berikut ringkasan aduan Anda: pekerjaan belum selesai dan bantuan belum diterima. Apakah sudah sesuai untuk dikirim?\n# 171158", KindKonfirmasi},
+		{"*Ringkasan aduan*\u200b: Aduan telah kami catat. Apakah sudah benar?", KindKonfirmasi},
+		{"Ringkasan aduan: Aduan Anda kami terima. Nomor tiket ADU-20261125-A1B2. Apakah sudah sesuai untuk dikirim?", KindKonfirmasi},
+	}
+	for _, c := range cases {
+		t.Run(c.text, func(t *testing.T) {
+			if got := DetectQuestionKind(c.text); got != c.want {
+				t.Fatalf("Detect(%q) = %q, want %q", c.text, got, c.want)
+			}
+			if done, reason := IsDone(c.text); done || reason != "" {
+				t.Fatalf("prompt must not finish session: done=%v reason=%q", done, reason)
+			}
+		})
+	}
+}
+
+func TestIsDoneSampleCompletion(t *testing.T) {
+	cases := map[string]string{
+		"Aduan Anda kami terima. Terima kasih.":                             "aduan anda kami terima",
+		"*Aduan Anda*\u200b kami terima. Nomor aduan: `ADU-20261125-A1B2`.": "aduan anda kami terima",
+		"Baik, aduan telah kami catat.":                                     "aduan telah kami catat",
+		"*Aduan*\u200b telah kami catat. Silakan simpan nomor aduan Anda.":  "aduan telah kami catat",
+	}
+	for text, want := range cases {
+		if done, reason := IsDone(text); !done || reason != want {
+			t.Fatalf("IsDone(%q) = %v, %q; want true, %q", text, done, reason, want)
+		}
+	}
+	for _, text := range []string{
+		"Pekerjaan belum selesai, bantuan belum diterima, dan foto belum terkirim.",
+		"Detail kejadian dan alamat sudah kami catat. Boleh diinfokan nama Anda?",
+		"Apakah Anda ingin mengirim aduan? Aduan Anda kami terima setelah dikirim.",
+		"Ringkasan aduan: Aduan telah kami catat. Nomor aduan: ADU-20261125-A1B2. Apakah sudah sesuai untuk dikirim?",
+		"Pengaduan sudah kami batalkan. Aduan telah kami catat.",
+	} {
+		if done, reason := IsDone(text); done || reason != "" {
+			t.Fatalf("IsDone(%q) = %v, %q; want false, empty reason", text, done, reason)
+		}
+	}
+}
+
+func TestExtractTicketEngineFallback(t *testing.T) {
+	// Match the engine's last-bubble-first extraction without a database fixture.
+	bubbles := []string{
+		"Nomor tiket #385692",
+		"Berikut ringkasan aduan Anda. Apakah sudah sesuai untuk dikirim?\n# 171158",
+		"Nomor aduan: *ADU-20261125-A1B2*\u200b",
+		"Aduan Anda kami terima.\n# 171159",
+	}
+	ticket := ExtractTicket(bubbles[len(bubbles)-1])
+	if ticket != "" {
+		t.Fatalf("last bubble marker must not suppress excerpt fallback, got %q", ticket)
+	}
+	ticket = ExtractTicket(LastNExcerpt(bubbles, len(bubbles)))
+	if ticket != "ADU-20261125-A1B2" {
+		t.Fatalf("excerpt ticket = %q, want ADU-20261125-A1B2", ticket)
 	}
 }
 

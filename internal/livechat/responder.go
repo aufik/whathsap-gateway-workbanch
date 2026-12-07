@@ -2,19 +2,24 @@ package livechat
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
+	"time"
 )
 
 // AIHook lets the caller inject an optional LLM. It is kept as an interface so
 // the responder can fall back locally when the LLM is not configured (or takes
 // too long) without pulling the ai package into every test.
 type AIHook interface {
-	// ComposeAnswer asks the LLM to rewrite a target answer into one chat
-	// sentence according to the session's category mode (benar, typo, ngasal, celah).
-	// Implementations must return ("", nil) when disabled.
-	ComposeAnswer(ctx context.Context, mode CategoryMode, kind QuestionKind, draft, botQuestion string) (string, error)
+	// ComposeAnswer resolves the latest intent using session facts and history.
+	ComposeAnswer(ctx context.Context, kind QuestionKind, in AnswerInput) (AIAnswer, error)
+}
+
+type AIAnswer struct {
+	Kind QuestionKind `json:"kind"`
+	Text string       `json:"text"`
 }
 
 // AnswerInput is the immutable session data the responder uses. It comes from
@@ -25,6 +30,8 @@ type AnswerInput struct {
 	Random      *rand.Rand
 	OutsideUsed bool // set to true when this answer used an extra-Medan coord
 	BotContext  string
+	History     string
+	AIEngine    string
 	IsRepeat    bool
 }
 
@@ -40,6 +47,7 @@ type AnswerResult struct {
 	// DidUseOutsideLoc tells the engine to flip AnswerInput.OutsideUsed for the
 	// next turn; it is only ever set by celah mode (max 1 per session).
 	DidUseOutsideLoc bool
+	Err              error
 }
 
 // Location is a parsed map coordinate ready to be sent as a LocationMessage.
@@ -50,8 +58,7 @@ type Location struct {
 	Address string
 }
 
-// Responder turns a bot question into the next outgoing answer. It never calls
-// the network; the optional AI hook only *rewrites* the deterministic draft.
+// Responder resolves a bot question while keeping native payloads under code control.
 type Responder struct {
 	AI AIHook
 }
@@ -62,27 +69,29 @@ func (r *Responder) ComposeForKind(ctx context.Context, kind QuestionKind, in An
 	mode := in.Session.CategoryMode
 	base, media, loc, note, usedOutside := r.localDraft(in, kind, mode)
 
-	// When AI hook is present and we don't have media/loc, let AI compose the answer
-	// according to the selected mode (benar, typo, ngasal, celah).
-	if r.AI != nil && media == nil && loc == nil {
-		promptContext := in.BotContext
-		if promptContext == "" {
-			promptContext = in.Session.Title
-		}
-		factualDraft, _, _, _, _ := r.factualDraft(in, kind)
-		draft := factualDraft
-		if draft == "" {
-			draft = base
-		}
-		if rewritten, err := r.AI.ComposeAnswer(ctx, mode, kind, draft, promptContext); err == nil {
-			if clean := sanitizeAIText(rewritten); clean != "" {
-				base = clean
-				note = joinNote(note, fmt.Sprintf("ai:%s", mode))
+	// Keep native media/location delivery deterministic; AI resolves text intents.
+	if r.AI != nil && media == nil && loc == nil && kind != KindBatalKonfirmasi {
+		proposal, err := r.AI.ComposeAnswer(ctx, kind, in)
+		if err == nil && validAnswerKind(proposal.Kind) && strings.TrimSpace(proposal.Text) != "" {
+			kind = proposal.Kind
+			base, media, loc, note, usedOutside = r.localDraft(in, kind, mode)
+			if media == nil && loc == nil && kind != KindBerkas && kind != KindTitikLokasi && kind != KindBatalKonfirmasi {
+				base = sanitizeAIText(proposal.Text)
 			}
+			note = joinNote(note, fmt.Sprintf("ai:%s", mode))
+		} else {
+			// Never persist provider errors: they can contain credentials or payloads.
+			note = joinNote(note, "source:local; AI unavailable or intent unresolved")
 		}
 	}
-	if len(base) > 900 {
-		base = base[:900] + "…"
+	if kind == KindUnknown || kind == KindLainnya {
+		return AnswerResult{Kind: kind, Note: note, Err: errors.New("pertanyaan bot tidak dipahami; sesi dihentikan tanpa mengirim jawaban generik")}
+	}
+	if !strings.Contains(note, "ai:") {
+		note = joinNote(note, "source:local")
+	}
+	if runes := []rune(base); len(runes) > 900 {
+		base = string(runes[:900]) + "…"
 	}
 	return AnswerResult{
 		Kind:             kind,
@@ -93,6 +102,15 @@ func (r *Responder) ComposeForKind(ctx context.Context, kind QuestionKind, in An
 		Note:             note,
 		DidUseOutsideLoc: usedOutside,
 	}
+}
+
+func validAnswerKind(kind QuestionKind) bool {
+	switch kind {
+	case KindNama, KindJudulLaporan, KindIsiLaporan, KindTanggal, KindAlamat,
+		KindTitikLokasi, KindBerkas, KindBatalKonfirmasi, KindKonfirmasi, KindMenuAwal:
+		return true
+	}
+	return false
 }
 
 // factualDraft generates the fact-correct draft for this field using phrase variations (Lapis A).
@@ -107,6 +125,12 @@ func (r *Responder) factualDraft(in AnswerInput, kind QuestionKind) (base string
 		base = pickJudul(sess.Title, in.IsRepeat, in.Random)
 	case KindTanggal:
 		base = pickTanggal(sess.TanggalKejadian, in.IsRepeat, in.Random)
+		if strings.Contains(NormalizeForDetect(in.BotContext), "format tanggal") {
+			if date, err := time.Parse("2006-01-02", sess.TanggalKejadian); err == nil {
+				months := [...]string{"Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"}
+				base = fmt.Sprintf("%d %s %d", date.Day(), months[date.Month()-1], date.Year())
+			}
+		}
 	case KindAlamat:
 		base = pickAlamat(sess.AlamatKejadian, in.IsRepeat, in.Random)
 	case KindIsiLaporan:
@@ -384,24 +408,11 @@ func pickJudul(title string, isRepeat bool, rng *rand.Rand) string {
 }
 
 func pickReportOrCoherent(reportText, title string, isRepeat bool, rng *rand.Rand) string {
-	clean := strings.TrimSpace(reportText)
-	if clean != "" {
-		return pickReport(clean, isRepeat, rng)
+	complaint := ResolveCivicCase(title, reportText, CivicCase{})
+	if strings.TrimSpace(complaint.ReportText) == "" {
+		return "Saya belum mengisi rincian laporan."
 	}
-	cleanTitle := strings.ToLower(title)
-	for _, c := range randomCases {
-		if strings.Contains(cleanTitle, strings.ToLower(c.Title)) || strings.Contains(strings.ToLower(c.Title), cleanTitle) {
-			return pickReport(c.ReportText, isRepeat, rng)
-		}
-	}
-	if len(randomCases) > 0 {
-		idx := 0
-		if rng != nil {
-			idx = rng.Intn(len(randomCases))
-		}
-		return pickReport(randomCases[idx].ReportText, isRepeat, rng)
-	}
-	return "Ada kendala di lokasi tersebut min, tolong segera dibantu diperiksa."
+	return pickReport(complaint.ReportText, isRepeat, rng)
 }
 
 func pickDynamicReport(botContext string, rng *rand.Rand) string {
@@ -502,8 +513,8 @@ func sanitizeAIText(s string) string {
 		return ""
 	}
 	s = strings.NewReplacer("\r", " ", "\n", " ").Replace(s)
-	if len(s) > 900 {
-		s = s[:900]
+	if runes := []rune(s); len(runes) > 900 {
+		s = string(runes[:900])
 	}
 	return s
 }
